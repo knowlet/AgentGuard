@@ -6,9 +6,7 @@ import unittest
 from agentguard.context import HEADER_EXPRESSIONS
 from agentguard.coverage import (
     COVERAGE_SCOPE_PHASE,
-    EVIDENCE_KEYS,
     EVIDENCE_KIND,
-    EVIDENCE_ROW_KEYS,
     INGRESS_REJECTION_CODE,
     MATRIX_KIND,
     CoverageRejected,
@@ -18,7 +16,6 @@ from agentguard.coverage import (
     route_sha256,
     validate_coverage_evidence,
     validate_coverage_route,
-    validate_matrix,
 )
 
 
@@ -109,6 +106,23 @@ class CoveragePreflight(unittest.TestCase):
             'rows': rows,
             'unknown_original_fields_rejected_before_normalization': True,
         }
+
+    def validate_route(self, route, config, raw, matrix, bindings):
+        """Call the preflight with this fixture's trusted evidence digests."""
+        return validate_coverage_route(
+            route,
+            deployment_config=config,
+            coverage_raw=raw,
+            coverage_artifact_sha256=hashlib.sha256(raw).hexdigest(),
+            expected_matrix=matrix,
+            trusted_matrix_sha256=matrix_sha256(matrix),
+            trusted_gateway_log_sha256=self.gateway_evidence()['log_artifact_sha256'],
+            trusted_gateway_evidence_sha256=gateway_evidence_sha256(
+                self.gateway_evidence()),
+            expected_bindings=bindings,
+            expected_scope=matrix['scope'],
+            now=self.NOW,
+        )
 
     def evidence(self, matrix=None, route=None):
         matrix = matrix or self.matrix(route)
@@ -292,20 +306,7 @@ class CoveragePreflight(unittest.TestCase):
         evidence = self.evidence(matrix, route)
         raw = json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode()
         with self.assertRaisesRegex(CoverageRejected, 'COVERAGE_ROUTE_SCOPE_MISMATCH'):
-            validate_coverage_route(
-                mutated,
-                deployment_config=mutated_config,
-                coverage_raw=raw,
-                coverage_artifact_sha256=hashlib.sha256(raw).hexdigest(),
-                expected_matrix=matrix,
-                trusted_matrix_sha256=matrix_sha256(matrix),
-                trusted_gateway_log_sha256=self.gateway_evidence()['log_artifact_sha256'],
-                trusted_gateway_evidence_sha256=gateway_evidence_sha256(
-                    self.gateway_evidence()),
-                expected_bindings=bindings,
-                expected_scope=matrix['scope'],
-                now=self.NOW,
-            )
+            self.validate_route(mutated, mutated_config, raw, matrix, bindings)
 
     def test_route_authority_rejects_json_type_coercion(self):
         for actual_value, caller_value in ((True, 1), (False, 0.0), (1, 1.0)):
@@ -327,20 +328,7 @@ class CoveragePreflight(unittest.TestCase):
                 ).encode()
                 with self.assertRaisesRegex(
                         CoverageRejected, 'COVERAGE_ROUTE_SELECTION_MISMATCH'):
-                    validate_coverage_route(
-                        caller_route,
-                        deployment_config=config,
-                        coverage_raw=raw,
-                        coverage_artifact_sha256=hashlib.sha256(raw).hexdigest(),
-                        expected_matrix=matrix,
-                        trusted_matrix_sha256=matrix_sha256(matrix),
-                        trusted_gateway_log_sha256=self.gateway_evidence()['log_artifact_sha256'],
-                        trusted_gateway_evidence_sha256=gateway_evidence_sha256(
-                            self.gateway_evidence()),
-                        expected_bindings=bindings,
-                        expected_scope=matrix['scope'],
-                        now=self.NOW,
-                    )
+                    self.validate_route(caller_route, config, raw, matrix, bindings)
 
     def test_route_key_order_is_not_semantic(self):
         route = self.route()
@@ -354,20 +342,7 @@ class CoveragePreflight(unittest.TestCase):
         matrix['bindings'] = bindings
         evidence = self.evidence(matrix, route)
         raw = json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode()
-        result = validate_coverage_route(
-            reordered,
-            deployment_config=config,
-            coverage_raw=raw,
-            coverage_artifact_sha256=hashlib.sha256(raw).hexdigest(),
-            expected_matrix=matrix,
-            trusted_matrix_sha256=matrix_sha256(matrix),
-            trusted_gateway_log_sha256=self.gateway_evidence()['log_artifact_sha256'],
-            trusted_gateway_evidence_sha256=gateway_evidence_sha256(
-                self.gateway_evidence()),
-            expected_bindings=bindings,
-            expected_scope=matrix['scope'],
-            now=self.NOW,
-        )
+        result = self.validate_route(reordered, config, raw, matrix, bindings)
         self.assertEqual(result['status'], 'COVERAGE_ROUTE_PREFLIGHTED')
 
     def test_route_preflight_binds_complete_deployment_config(self):
@@ -378,38 +353,12 @@ class CoveragePreflight(unittest.TestCase):
         matrix['bindings'] = bindings
         evidence = self.evidence(matrix, route)
         raw = json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode()
-        result = validate_coverage_route(
-            route,
-            deployment_config=config,
-            coverage_raw=raw,
-            coverage_artifact_sha256=hashlib.sha256(raw).hexdigest(),
-            expected_matrix=matrix,
-            trusted_matrix_sha256=matrix_sha256(matrix),
-            trusted_gateway_log_sha256=self.gateway_evidence()['log_artifact_sha256'],
-            trusted_gateway_evidence_sha256=gateway_evidence_sha256(
-                self.gateway_evidence()),
-            expected_bindings=bindings,
-            expected_scope=matrix['scope'],
-            now=self.NOW,
-        )
+        result = self.validate_route(route, config, raw, matrix, bindings)
         self.assertEqual(result['runtime_status'], 'NOT_EVALUATED')
         changed_config = copy.deepcopy(config)
         changed_config['binds'][0]['port'] = 9001
         with self.assertRaisesRegex(CoverageRejected, 'COVERAGE_DEPLOYMENT_BINDING_MISMATCH'):
-            validate_coverage_route(
-                route,
-                deployment_config=changed_config,
-                coverage_raw=raw,
-                coverage_artifact_sha256=hashlib.sha256(raw).hexdigest(),
-                expected_matrix=matrix,
-                trusted_matrix_sha256=matrix_sha256(matrix),
-                trusted_gateway_log_sha256=self.gateway_evidence()['log_artifact_sha256'],
-                trusted_gateway_evidence_sha256=gateway_evidence_sha256(
-                    self.gateway_evidence()),
-                expected_bindings=bindings,
-                expected_scope=matrix['scope'],
-                now=self.NOW,
-            )
+            self.validate_route(route, changed_config, raw, matrix, bindings)
 
     def test_route_digest_covers_backend_identity_too(self):
         route = self.route()
@@ -479,20 +428,7 @@ class CoveragePreflight(unittest.TestCase):
         matrix['bindings'] = bindings
         evidence = self.evidence(matrix, route)
         raw = json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode()
-        result = validate_coverage_route(
-            route,
-            deployment_config=self.deployment_config(route),
-            coverage_raw=raw,
-            coverage_artifact_sha256=hashlib.sha256(raw).hexdigest(),
-            expected_matrix=matrix,
-            trusted_matrix_sha256=matrix_sha256(matrix),
-            trusted_gateway_log_sha256=self.gateway_evidence()['log_artifact_sha256'],
-            trusted_gateway_evidence_sha256=gateway_evidence_sha256(
-                self.gateway_evidence()),
-            expected_bindings=bindings,
-            expected_scope=matrix['scope'],
-            now=self.NOW,
-        )
+        result = self.validate_route(route, self.deployment_config(route), raw, matrix, bindings)
         self.assertEqual(result['status'], 'COVERAGE_ROUTE_PREFLIGHTED')
         self.assertEqual(result['runtime_status'], 'NOT_EVALUATED')
 
