@@ -347,6 +347,47 @@ class DeriveRow(unittest.TestCase):
 
 
 class HTTPObservations(unittest.TestCase):
+    def test_req_stream_finishes_as_sse_and_stays_unrejected(self):
+        # req-stream is the only row that sets stream true. A JSON completion
+        # there is not a finished SSE body, so the stock gateway fails the
+        # response body and the client races a connection reset.
+        row = profile_row("req-stream")
+        payload = probe.fixture_document(row, MARKER)
+        self.assertIs(payload["stream"], True)
+        legacy = json.dumps(probe.base_response(), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.assertIsNotNone(probe.sse_stream_defect(legacy))
+        expected = probe.finished_chat_sse(probe.base_response())
+        self.assertIsNone(probe.sse_stream_defect(expected))
+        for body in (
+            legacy,
+            expected[:expected.index(b"data: [DONE]")],
+            expected.replace(b"data: [DONE]\n\n", b""),
+            expected + b" ",
+            expected + b"\n\n",
+            expected.replace(b"chat.completion.chunk", b"chat.completion"),
+        ):
+            self.assertIsNotNone(probe.sse_stream_defect(body))
+        with probe.fixture_server() as (state, port):
+            url = f"http://127.0.0.1:{port}/v1/chat/completions"
+            state.reset({}, {})
+            obs = probe.observe_case(url, state, payload, timeout=5)
+            state.reset({}, {})
+            plain = probe.observe_case(url, state, probe.base_request(), timeout=5)
+        self.assertEqual(obs["http_status"], 200)
+        self.assertEqual(obs["client_body"], expected)
+        self.assertIsNone(probe.sse_stream_defect(obs["client_body"]))
+        snap = obs["snapshot"]
+        self.assertEqual(snap["upstream_count"], 1)
+        self.assertIs(snap["backend_payloads"][0]["stream"], True)
+        self.assertEqual(snap["backend_responses"], [expected.decode("utf-8")])
+        measured = probe.derive_row(row, MARKER, obs)
+        self.assertEqual(measured["measured_status"], "forwarded_uninspected")
+        self.assertIs(measured["gateway_rejected_before_normalization"], False)
+        self.assertIsNone(measured["gateway_rejection_code"])
+        self.assertEqual(plain["http_status"], 200)
+        self.assertEqual(json.loads(plain["client_body"]), probe.base_response())
+        self.assertIsNotNone(probe.sse_stream_defect(plain["client_body"]))
+
     def test_invalid_backend_json_retains_bytes_without_field_evidence(self):
         opener = build_opener(ProxyHandler({}))
         with probe.fixture_server() as (state, port):
