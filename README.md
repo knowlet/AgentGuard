@@ -25,13 +25,14 @@ AgentGuard 是以 **AgentGateway 作為 enforcement plane** 的 protocol-aware a
 python3 -m unittest discover -s tests -v
 python3 -m tools.fetch_gateway --output /tmp/agentgateway-v1.5.0
 python3 -m tools.gateway_probe --gateway-bin /tmp/agentgateway-v1.5.0 --report reports/gateway-stock.json
-python3 -m tools.field_coverage_probe --gateway-bin /tmp/agentgateway-v1.5.0 --report reports/field-coverage.json
+run_dir=$(mktemp -d)
+python3 -m tools.field_coverage_probe --gateway-bin /tmp/agentgateway-v1.5.0 --report "$run_dir/field-coverage.json"
 docker compose -f deploy/compose/compose.yaml --profile cpu-e2e run --build --rm diagnostic
 ```
 
 Stock 結果應為 `diagnostic_status=VULNERABILITY_REPRODUCED`、`protected_wire_gate=FAIL`。不能用 stock workflow 的綠燈替代 protected release gate。
 
-Field probe 的 exit 0 只代表量測完成；`coverage_gate`、`p0_release_gate` 與 `asr_fpr` 均為 `NOT_EVALUATED`。它保留 `forwarded_uninspected`／`unknown` 等缺口，不會把 marker 抵達或遺失改判為已防護。上述 Compose 命令僅執行 stock wire diagnostic，不執行 field probe。
+每次執行先用 `mktemp -d` 取得新的 `$run_dir`，該次的 `field-coverage.json`、`field-coverage.observations.json` 與 `field-coverage.gateway.log` 只寫在這個目錄。Field probe 的 exit 0 只代表量測完成；`coverage_gate`、`p0_release_gate` 與 `asr_fpr` 均為 `NOT_EVALUATED`。它保留 `forwarded_uninspected`／`unknown` 等缺口，不會把 marker 抵達或遺失改判為已防護。上述 Compose 命令僅執行 stock wire diagnostic，不執行 field probe。
 
 ### 下游 patch 與真實驗收
 

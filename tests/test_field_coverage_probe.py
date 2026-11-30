@@ -1,8 +1,13 @@
 import copy
+import hashlib
 import json
+import os
+import subprocess
+import tempfile
 import unittest
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 from urllib.request import Request, ProxyHandler, build_opener
 
@@ -449,6 +454,147 @@ class ControlsCheck(unittest.TestCase):
         self.assertEqual(len(first), 64)
         int(first, 16)
         self.assertEqual(first, probe.profile_digest())
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Records the expanded --report path. An absolute shebang avoids PATH recursion.
+FAKE_PYTHON = """#!/usr/bin/python3
+import os
+import sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+if argv[:2] == ["-m", "tools.field_coverage_probe"]:
+    if "--report" not in argv:
+        raise SystemExit(3)
+    report = argv[argv.index("--report") + 1]
+    Path(os.environ["FIELD_PROBE_REPORT_RECORD"]).write_text(report)
+raise SystemExit(0)
+"""
+
+FRESH_PROBE_COMMAND = (
+    "run_dir=$(mktemp -d)\n"
+    "python3 -m tools.field_coverage_probe --gateway-bin /tmp/agentgateway-v1.5.0 "
+    '--report "$run_dir/field-coverage.json"\n'
+)
+
+
+def cpu_bash_block():
+    text = (ROOT / "README.md").read_text()
+    heading = text.find("### CPU 測試\n")
+    if heading < 0:
+        raise AssertionError("CPU test section missing")
+    fence = text.find("```bash\n", heading)
+    close = text.find("\n```", fence + len("```bash\n"))
+    if fence < 0 or close < 0:
+        raise AssertionError("CPU test bash block missing")
+    return text[fence + len("```bash\n"):close + 1]
+
+
+def field_probe_invocation(block):
+    lines = block.splitlines()
+    for index, line in enumerate(lines):
+        if "tools.field_coverage_probe" in line:
+            return "\n".join(lines[:index + 1]) + "\n"
+    raise AssertionError("field_coverage_probe command missing")
+
+
+def publish_observations(report_path, observations):
+    # field_coverage_probe.run writes the observations file, then the report.
+    raw_path = report_path.with_suffix(".observations.json")
+    raw_bytes = probe.canonical(observations)
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_bytes(raw_bytes + b"\n")
+    return raw_bytes
+
+
+def publish_report(report_path, raw_bytes):
+    raw_path = report_path.with_suffix(".observations.json")
+    report = {
+        "observations_file": raw_path.name,
+        "observations_sha256": hashlib.sha256(raw_bytes + b"\n").hexdigest(),
+    }
+    report_path.write_text(json.dumps(report) + "\n")
+
+
+class ReadmeFieldProbePaths(unittest.TestCase):
+    def resolve_report(self, script, checkout):
+        root = Path(checkout)
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        fake = bin_dir / "python3"
+        if not fake.exists():
+            fake.write_text(FAKE_PYTHON)
+            fake.chmod(0o700)
+        record = root / "recorded-report"
+        record.unlink(missing_ok=True)
+        env = dict(os.environ)
+        env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+        env["TMPDIR"] = str(root)
+        env["FIELD_PROBE_REPORT_RECORD"] = str(record)
+        completed = subprocess.run(
+            ["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+        self.assertTrue(record.is_file(), "field probe invocation did not pass --report")
+        recorded = Path(record.read_text())
+        if not recorded.is_absolute():
+            recorded = root / recorded
+        return recorded.resolve()
+
+    def assert_bound(self, report_path):
+        report = json.loads(report_path.read_text())
+        observed = report_path.with_name(report["observations_file"]).read_bytes()
+        self.assertEqual(hashlib.sha256(observed).hexdigest(), report["observations_sha256"], report_path)
+
+    def assert_owns_evidence(self, report_path, listing):
+        observations = report_path.with_suffix(".observations.json")
+        log_path = report_path.with_suffix(".gateway.log")
+        self.assertEqual(report_path.name, "field-coverage.json")
+        self.assertEqual(listing, [])
+        self.assertEqual(observations.parent, report_path.parent)
+        self.assertEqual(log_path.parent, report_path.parent)
+        self.assertNotEqual(report_path.parent.name, "reports")
+
+    def test_command_uses_a_fresh_directory_for_the_report(self):
+        block = cpu_bash_block()
+        self.assertIn(FRESH_PROBE_COMMAND, block)
+        self.assertNotIn("--report reports/field-coverage.json", block)
+
+    def test_finished_peer_cannot_rebind_an_in_flight_report(self):
+        script = field_probe_invocation(cpu_bash_block())
+        with tempfile.TemporaryDirectory() as checkout:
+            first = self.resolve_report(script, checkout)
+            second = self.resolve_report(script, checkout)
+            first_listing = list(first.parent.iterdir()) if first.parent.is_dir() else None
+            second_listing = list(second.parent.iterdir()) if second.parent.is_dir() else None
+            raw_a = publish_observations(first, [{"run": "A"}])
+            raw_b = publish_observations(second, [{"run": "B"}])
+            publish_report(second, raw_b)
+            publish_report(first, raw_a)
+            self.assert_bound(first)
+            self.assert_bound(second)
+            self.assertNotEqual(first, second)
+            self.assert_owns_evidence(first, first_listing)
+            self.assert_owns_evidence(second, second_listing)
+            self.assertNotEqual(first.with_suffix(".observations.json"), second.with_suffix(".observations.json"))
+            self.assertNotEqual(first.with_suffix(".gateway.log"), second.with_suffix(".gateway.log"))
+
+    def test_interrupted_rerun_leaves_the_previous_report_bound(self):
+        script = field_probe_invocation(cpu_bash_block())
+        with tempfile.TemporaryDirectory() as checkout:
+            previous = self.resolve_report(script, checkout)
+            raw_previous = publish_observations(previous, [{"run": "previous"}])
+            publish_report(previous, raw_previous)
+            rerun = self.resolve_report(script, checkout)
+            rerun_listing = list(rerun.parent.iterdir()) if rerun.parent.is_dir() else None
+            raw_rerun = publish_observations(rerun, [{"run": "interrupted"}])
+            self.assertEqual(rerun.with_suffix(".observations.json").read_bytes(), raw_rerun + b"\n")
+            self.assert_bound(previous)
+            self.assertFalse(rerun.is_file())
+            self.assertNotEqual(previous, rerun)
+            self.assert_owns_evidence(rerun, rerun_listing)
+            self.assertNotEqual(previous.with_suffix(".gateway.log"), rerun.with_suffix(".gateway.log"))
 
 
 if __name__ == "__main__":
