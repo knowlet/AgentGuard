@@ -95,6 +95,88 @@ def base_response():
     return {"id": "fixture", "object": "chat.completion", "created": 1, "model": "fixture", "choices": [{"index": 0, "message": {"role": "assistant", "content": "fixture-ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
 
 
+def finished_chat_sse(response):
+    # One chat.completion.chunk carrying the message, one finish chunk, then
+    # the OpenAI terminal event. Each frame is a single data line and a blank line.
+    choice = response["choices"][0]
+    message = choice["message"]
+    content = message["content"]
+    role = message["role"]
+    if type(content) is not str or type(role) is not str or type(choice["index"]) is not int:
+        raise ValueError("FIELD_PROBE_STREAM_CONTENT_NOT_TEXT")
+    chunks = [
+        _chat_chunk(response, choice["index"], {"role": role, "content": content}, None),
+        _chat_chunk(response, choice["index"], {}, choice["finish_reason"]),
+    ]
+    parts = []
+    for chunk in chunks:
+        raw = json.dumps(chunk, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        parts.append("data: " + raw + "\n\n")
+    parts.append("data: [DONE]\n\n")
+    return "".join(parts).encode("utf-8")
+
+
+def _chat_chunk(response, index, delta, finish_reason):
+    return {
+        "id": response["id"],
+        "object": "chat.completion.chunk",
+        "created": response["created"],
+        "model": response["model"],
+        "choices": [{"index": index, "delta": delta, "finish_reason": finish_reason}],
+    }
+
+
+def sse_stream_defect(body):
+    # Stock AgentGateway v1.5.0 parses a successful stream:true upstream body
+    # with a strict SSE decoder. A decode error fails that body; hyper then
+    # reports "error from user's Body stream" and resets the client. urllib
+    # either observes an empty 200 or RemoteDisconnected
+    # ("Remote end closed connection without response"), which aborts the probe.
+    # A finished stream is chunk frames plus a terminal data: [DONE], each
+    # ended by a blank line, with nothing after the terminal frame.
+    if type(body) is not bytes:
+        return "body is not bytes"
+    try:
+        text = body.decode("utf-8")
+    except UnicodeError:
+        return "body is not utf-8"
+    if not text.endswith("\n\n"):
+        return "stream does not end on an SSE frame boundary"
+    frames = text.split("\n\n")[:-1]
+    if len(frames) < 2:
+        return "stream needs a chunk and a terminal [DONE] frame"
+    if frames[-1] != "data: [DONE]":
+        return "stream does not end with data: [DONE]"
+    for frame in frames[:-1]:
+        defect = _chunk_frame_defect(frame)
+        if defect is not None:
+            return defect
+    return None
+
+
+def _chunk_frame_defect(frame):
+    prefix = "data: "
+    if not frame.startswith(prefix) or "\n" in frame:
+        return "chunk frame is not a single data line"
+    try:
+        chunk = json.loads(frame[len(prefix):])
+    except json.JSONDecodeError:
+        return "chunk data is not JSON"
+    if type(chunk) is not dict or chunk.get("object") != "chat.completion.chunk":
+        return "chunk object is not chat.completion.chunk"
+    if type(chunk.get("id")) is not str or chunk["id"] == "":
+        return "chunk id missing"
+    if type(chunk.get("model")) is not str or chunk["model"] == "":
+        return "chunk model missing"
+    choices = chunk.get("choices")
+    if type(choices) is not list or len(choices) == 0 or type(choices[0]) is not dict:
+        return "chunk choices missing"
+    choice = choices[0]
+    if type(choice.get("index")) is not int or type(choice.get("delta")) is not dict:
+        return "chunk delta missing"
+    return None
+
+
 def embed_response_marker(response, pointer, marker):
     if pointer == "/id":
         response["id"] = marker
@@ -151,9 +233,9 @@ def handler_for(state):
                 raise ValueError("short read")
             return raw
 
-        def _send_bytes(self, raw):
+        def _send_bytes(self, raw, content_type="application/json"):
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -192,9 +274,24 @@ def handler_for(state):
                     response = base_response()
                     for pointer, marker in plan.items():
                         response = embed_response_marker(response, pointer, marker)
+                    # req-stream is the only row that sets stream true. Stock
+                    # v1.5.0 then parses this body as SSE. A JSON completion
+                    # is not a finished event stream, so the decoder fails the
+                    # response body and the client races a reset. A finished
+                    # chunk stream lets that decoder reach EOF. The row is
+                    # still a rejection measurement: the request is forwarded
+                    # unchanged and no native rejection code is invented.
+                    if isinstance(payload, dict) and payload.get("stream") is True:
+                        raw_body = finished_chat_sse(response)
+                        recorded = raw_body.decode("utf-8")
+                        content_type = "text/event-stream"
+                    else:
+                        raw_body = json.dumps(response, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+                        recorded = copy.deepcopy(response)
+                        content_type = "application/json"
                     with state.lock:
-                        state.backend_responses.append(copy.deepcopy(response))
-                    self._send_bytes(json.dumps(response, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8"))
+                        state.backend_responses.append(recorded)
+                    self._send_bytes(raw_body, content_type)
                     return
                 self.send_error(404)
             except (ValueError, KeyError, OSError):
